@@ -53,9 +53,11 @@ body,
   overflow: hidden;
   user-select: none;
   color: var(--ui-text);
+  color-scheme: dark;
 }
 
 .studio-root.light-canvas {
+  color-scheme: light;
   --ui-bg: rgba(244, 241, 234, 0.96);
   --ui-surface: rgba(20, 18, 22, 0.07);
   --ui-surface-hover: rgba(20, 18, 22, 0.14);
@@ -78,6 +80,11 @@ body,
 
 .viewport-host:active {
   cursor: grabbing;
+}
+
+.viewport-host.recording canvas {
+  object-fit: contain;
+  background: var(--ui-bg);
 }
 
 .webgl-fallback {
@@ -112,7 +119,7 @@ body,
   position: fixed;
   top: 0;
   bottom: 0;
-  width: 18px;
+  width: 24px;
   transform: translateX(-50%);
   z-index: 15;
   cursor: ew-resize;
@@ -133,12 +140,16 @@ body,
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
 }
 
+.studio-root.light-canvas .split-handle::after {
+  background: #141216;
+  border-color: rgba(255, 255, 255, 0.45);
+}
+
 .split-handle:focus-visible {
   outline: 2px solid var(--ui-accent);
   outline-offset: -2px;
 }
 
-/* Subtle recovery chip when UI chrome is hidden via H */
 .ui-restore-bar {
   position: fixed;
   top: 14px;
@@ -146,13 +157,6 @@ body,
   z-index: 30;
   display: flex;
   gap: 8px;
-  opacity: 0.65;
-  transition: opacity 140ms ease;
-}
-
-.ui-restore-bar:hover,
-.ui-restore-bar:focus-within {
-  opacity: 1;
 }
 
 /* Visible focus rings everywhere */
@@ -368,18 +372,54 @@ input:focus-visible {
 }
 
 .inspector-scroll {
+  position: relative;
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   padding: 10px 12px 12px;
   scrollbar-width: thin;
-  scrollbar-color: var(--ui-border-strong) transparent;
+  scrollbar-color: var(--ui-border-strong) var(--ui-surface);
+}
+
+.inspector[data-more-below="true"] .inspector-footer {
+  box-shadow: 0 -10px 18px -6px rgba(0, 0, 0, 0.55);
+}
+
+.studio-root.light-canvas .inspector[data-more-below="true"] .inspector-footer {
+  box-shadow: 0 -10px 18px -6px rgba(20, 18, 22, 0.16);
+}
+
+.inspector::-webkit-scrollbar,
+.inspector-scroll::-webkit-scrollbar {
+  width: 8px;
+}
+
+.inspector::-webkit-scrollbar-track,
+.inspector-scroll::-webkit-scrollbar-track {
+  background: var(--ui-surface);
+}
+
+.inspector::-webkit-scrollbar-thumb,
+.inspector-scroll::-webkit-scrollbar-thumb {
+  background: var(--ui-border-strong);
+  border-radius: 4px;
 }
 
 .credit-link {
   color: var(--ui-text);
   text-decoration: underline;
   text-underline-offset: 2px;
+}
+
+.credit-copy-btn {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ui-text);
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
 }
 
 .inspector-footer {
@@ -529,9 +569,10 @@ input:focus-visible {
   -webkit-appearance: none;
   appearance: none;
   width: 100%;
-  height: 4px;
+  height: 24px;
+  padding: 0;
   border-radius: 2px;
-  background: var(--ui-surface-hover);
+  background: linear-gradient(var(--ui-surface-hover), var(--ui-surface-hover)) center / 100% 4px no-repeat;
   cursor: pointer;
 }
 
@@ -572,6 +613,16 @@ input:focus-visible {
   background: rgba(255, 255, 255, 0.65);
 }
 
+.select option {
+  background: var(--ui-bg-solid);
+  color: var(--ui-text);
+}
+
+.studio-root.light-canvas .select option {
+  background: #f4f1ea;
+  color: #141216;
+}
+
 .select:focus,
 .text-input:focus {
   border-color: var(--ui-accent);
@@ -586,7 +637,7 @@ input:focus-visible {
 
 .action-row {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: auto 1fr 1fr;
   gap: 4px;
   margin-top: 8px;
 }
@@ -682,6 +733,9 @@ input:focus-visible {
   left: 50%;
   transform: translateX(-50%);
   z-index: 40;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   padding: 7px 14px;
   border: 1px solid var(--ui-border-strong);
   border-radius: 6px;
@@ -692,9 +746,35 @@ input:focus-visible {
   pointer-events: none;
 }
 
+.toast.has-action {
+  pointer-events: auto;
+}
+
+.toast-action {
+  padding: 2px 7px;
+  border: 1px solid var(--ui-accent);
+  border-radius: 4px;
+  background: var(--ui-accent-bg);
+  color: var(--ui-text);
+  font: 600 11px var(--font-ui);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.toast-action:hover {
+  background: var(--ui-surface-hover);
+}
+
 .toast.error {
   border-color: var(--ui-danger);
   color: #fda4af;
+}
+
+.toast.compact-corner {
+  top: 14px;
+  left: auto;
+  right: 14px;
+  transform: none;
 }
 
 .studio-root.light-canvas .toast.error {
@@ -702,8 +782,38 @@ input:focus-visible {
   color: #9f1239;
 }
 
-@media (max-width: 960px) {
-  .preset-dock {
+@media (max-width: 1023px), (max-height: 540px) {
+  .inspector {
+    display: block;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--ui-border-strong) transparent;
+  }
+  .inspector-scroll {
+    overflow-y: visible;
+  }
+}
+
+@media (max-width: 1023px) {
+  .toast {
+    top: 52px;
+    left: auto;
+    right: 12px;
+    transform: none;
+    max-width: calc(100dvw - 24px);
+  }
+  .toast.compact-corner {
+    top: 52px;
+    left: 14px;
+    right: auto;
+    max-width: calc(100dvw - 28px);
+  }
+  .preset-dock,
+  .preset-dock.with-panel {
+    left: 10px;
+    right: 10px;
+    bottom: 10px;
+    max-width: none;
     flex-wrap: nowrap;
     overflow-x: auto;
     scrollbar-width: thin;
@@ -714,6 +824,27 @@ input:focus-visible {
   }
   .preset-btn {
     flex-shrink: 0;
+  }
+  .studio-root.bottom-panel .viewport-host {
+    height: auto;
+    bottom: calc(58px + min(38dvh, 276px));
+  }
+  .inspector {
+    top: auto;
+    left: 10px;
+    right: 10px;
+    bottom: 58px;
+    width: auto;
+    max-height: min(38dvh, 276px);
+  }
+  .video-bar {
+    left: 10px;
+    right: 10px;
+    width: auto;
+    bottom: 58px;
+  }
+  .video-bar.with-panel {
+    bottom: calc(58px + min(38dvh, 276px) + 8px);
   }
 }
 
@@ -735,35 +866,22 @@ input:focus-visible {
     padding: 0 9px;
     font-size: 11px;
   }
-  .preset-dock,
-  .preset-dock.with-panel {
-    left: 10px;
-    right: 10px;
-    bottom: 10px;
-    max-width: none;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    scrollbar-width: thin;
-  }
   .preset-btn {
     padding: 5px 8px;
     font-size: 11px;
   }
-  .inspector {
-    top: auto;
-    left: 10px;
-    right: 10px;
-    bottom: 58px;
-    width: auto;
-    max-height: min(46dvh, 380px);
-  }
-  .video-bar {
-    left: 10px;
-    right: 10px;
-    width: auto;
-    bottom: 58px;
-  }
-  .video-bar.with-panel {
-    bottom: calc(58px + min(46dvh, 380px) + 8px);
+}
+
+@media (max-width: 440px) {
+  .brand-name {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
   }
 }

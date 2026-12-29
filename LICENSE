@@ -19,31 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-
-Third-Party Assets
-
-The bundled 3D model `public/head.glb` is NOT covered by the MIT License above:
-
-- Title: Sci Fi Head Low Poly
-- Author: Payam Tavakoli (https://sketchfab.com/payamtavakoli)
-- Source: https://sketchfab.com/3d-models/sci-fi-head-low-poly-e472fa3f74cf4ccf9266687b376c1789
-- License: Creative Commons Attribution 4.0 International (CC BY 4.0)
-  https://creativecommons.org/licenses/by/4.0/
-- Modifications: Normalized, centered, and shaded/re-lit at runtime inside Model2ASCII.
-
----
-
-Third-Party Shader Notices
-
-The GLSL shaders in `src/engine/renderer.ts` incorporate MIT-licensed code:
-
-1. 2D Simplex Noise (`snoise`, `mod289`, `permute`) from `ashima/webgl-noise`:
-   Copyright (C) 2011 by Ashima Arts (Simplex noise)
-   Copyright (C) 2011-2016 by Stefan Gustavson (Classic noise and others)
-   License: MIT — see `public/THIRD_PARTY_NOTICES.txt` for full text.
-
-2. ACES Filmic Tone Mapping adaptation (`RRTAndODTFit`, `acesToneMap`) from `three.js` (r160):
-   Copyright © 2010-2023 three.js authors
-   License: MIT — see `public/THIRD_PARTY_NOTICES.txt` for full text.

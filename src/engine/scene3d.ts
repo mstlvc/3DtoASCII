@@ -84,11 +84,36 @@ const TEXTURE_SLOTS = [
   "thicknessMap",
 ] as const;
 
-function disposeMaterial(mat: THREE.Material): void {
+function hasRenderableGeometry(obj: THREE.Object3D): boolean {
+  let found = false;
+  obj.traverse((child) => {
+    if (found) return;
+    if ((child as THREE.InstancedMesh).isInstancedMesh) {
+      const inst = child as THREE.InstancedMesh;
+      if (inst.count > 0 && (inst.geometry?.getAttribute("position")?.count ?? 0) > 0) {
+        found = true;
+      }
+      return;
+    }
+    const renderable = child as THREE.Mesh | THREE.Line | THREE.Points;
+    if (
+      ((renderable as THREE.Mesh).isMesh ||
+        (renderable as THREE.Line).isLine ||
+        (renderable as THREE.Points).isPoints) &&
+      (renderable.geometry?.getAttribute("position")?.count ?? 0) > 0
+    ) {
+      found = true;
+    }
+  });
+  return found;
+}
+
+function disposeMaterial(mat: THREE.Material, seenTextures = new Set<THREE.Texture>()): void {
   const rec = mat as unknown as Record<string, unknown>;
   for (const slot of TEXTURE_SLOTS) {
     const tex = rec[slot];
-    if (tex && tex instanceof THREE.Texture) {
+    if (tex instanceof THREE.Texture && !seenTextures.has(tex)) {
+      seenTextures.add(tex);
       const img = tex.image as { close?: () => void } | undefined;
       if (img && typeof img.close === "function") {
         img.close();
@@ -99,8 +124,9 @@ function disposeMaterial(mat: THREE.Material): void {
   mat.dispose();
 }
 
-function disposeObject(obj: THREE.Object3D): void {
+function disposeObject(obj: THREE.Object3D): Set<THREE.Material> {
   const seenMats = new Set<THREE.Material>();
+  const seenTextures = new Set<THREE.Texture>();
   const seenGeos = new Set<THREE.BufferGeometry>();
   const seenSkeletons = new Set<THREE.Skeleton>();
   obj.traverse((child) => {
@@ -118,16 +144,20 @@ function disposeObject(obj: THREE.Object3D): void {
       seenSkeletons.add(geomOwner.skeleton);
       geomOwner.skeleton.dispose();
     }
+    if ((child as THREE.InstancedMesh).isInstancedMesh) {
+      (child as THREE.InstancedMesh).dispose();
+    }
     if (geomOwner.material) {
       const mats = Array.isArray(geomOwner.material) ? geomOwner.material : [geomOwner.material];
       for (const m of mats) {
         if (m && !seenMats.has(m)) {
           seenMats.add(m);
-          disposeMaterial(m);
+          disposeMaterial(m, seenTextures);
         }
       }
     }
   });
+  return seenMats;
 }
 
 function buildProceduralModel(id: Exclude<BuiltinModelId, "head">): THREE.Group {
@@ -231,6 +261,7 @@ export class Scene3DController {
   private elapsed = 0;
   private aspect = 16 / 9;
   private isHead = true;
+  private usingDefaultView = true;
 
   constructor(interactionEl: HTMLElement, aspect: number) {
     this.aspect = Math.max(0.1, aspect);
@@ -244,6 +275,9 @@ export class Scene3DController {
     this.controls.enablePan = false;
     this.controls.minDistance = 2.2;
     this.controls.maxDistance = 14;
+    this.controls.addEventListener("start", () => {
+      this.usingDefaultView = false;
+    });
 
     this.ambient = new THREE.AmbientLight(0xffffff, 0.2);
     this.keyLight = new THREE.DirectionalLight(0xffffff, 2.5);
@@ -297,9 +331,15 @@ export class Scene3DController {
     this.aspect = Math.max(0.1, aspect);
     this.camera.aspect = this.aspect;
     this.camera.updateProjectionMatrix();
+    if (this.usingDefaultView) {
+      this.camera.position.set(0, 0.1, this.idealDistance());
+      this.controls.target.set(0, 0, 0);
+      this.controls.update();
+    }
   }
 
   resetCamera(): void {
+    this.usingDefaultView = true;
     this.camera.position.set(0, 0.1, this.idealDistance());
     this.controls.target.set(0, 0, 0);
     this.controls.update();
@@ -312,6 +352,16 @@ export class Scene3DController {
     preserveMaterials: boolean,
     overrideMat?: THREE.MeshStandardMaterial
   ): void {
+    obj.position.set(0, 0, 0);
+    obj.rotation.set(0, 0, 0);
+    obj.scale.setScalar(1);
+    obj.updateMatrixWorld(true);
+
+    const box = new THREE.Box3().setFromObject(obj);
+    if (!hasRenderableGeometry(obj) || box.isEmpty()) {
+      throw new Error("Model contains no renderable 3D geometry.");
+    }
+
     if (this.activeObject) {
       this.pivot.remove(this.activeObject);
       if (this.activeObject !== this.headCache) {
@@ -320,12 +370,6 @@ export class Scene3DController {
       this.activeObject = null;
     }
 
-    obj.position.set(0, 0, 0);
-    obj.rotation.set(0, 0, 0);
-    obj.scale.setScalar(1);
-    obj.updateMatrixWorld(true);
-
-    const box = new THREE.Box3().setFromObject(obj);
     const size = box.getSize(new THREE.Vector3());
     const maxDim = Math.max(size.x, size.y, size.z, 0.001);
     const scale = targetSize / maxDim;
@@ -336,10 +380,18 @@ export class Scene3DController {
     obj.position.sub(center);
 
     if (!preserveMaterials) {
+      let hasVertexColors = false;
+      obj.traverse((child) => {
+        const mesh = child as THREE.Mesh;
+        if (mesh.isMesh && mesh.geometry?.getAttribute("color")) {
+          hasVertexColors = true;
+        }
+      });
       const mat =
         overrideMat ??
         new THREE.MeshStandardMaterial({
-          color: 0xf0f4ff,
+          color: hasVertexColors ? 0xffffff : 0xf0f4ff,
+          vertexColors: hasVertexColors,
           side: THREE.DoubleSide,
           roughness: 0.46,
           metalness: 0.14,
@@ -355,8 +407,9 @@ export class Scene3DController {
           mesh.material = mat;
         }
       });
+      const seenTextures = new Set<THREE.Texture>();
       for (const om of oldMats) {
-        disposeMaterial(om);
+        disposeMaterial(om, seenTextures);
       }
     }
 
@@ -407,7 +460,12 @@ export class Scene3DController {
     return this.activeLabel;
   }
 
+  isBuiltinHead(): boolean {
+    return this.activeId === "head";
+  }
+
   nudgeCamera(dAzimuth: number, dPolar: number, dZoomFactor: number): void {
+    this.usingDefaultView = false;
     const offset = this.camera.position.clone().sub(this.controls.target);
     const sph = new THREE.Spherical().setFromVector3(offset);
     sph.theta += dAzimuth;
@@ -460,10 +518,11 @@ export class Scene3DController {
     const token = ++this.loadToken;
     const blockedRefs: string[] = [];
 
-    // Security & offline safety: block outbound network fetches when loading local .glb/.gltf files.
+    // Security & offline safety: block outbound network fetches and relative external URIs in local .glb/.gltf files.
+    const uuidBlobRe = /^blob:[^/]+\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     const manager = new THREE.LoadingManager();
     manager.setURLModifier((resUrl) => {
-      if (resUrl === url || resUrl.startsWith("data:") || resUrl.startsWith("blob:")) {
+      if (resUrl === url || resUrl.startsWith("data:") || (resUrl.startsWith("blob:") && uuidBlobRe.test(resUrl))) {
         return resUrl;
       }
       blockedRefs.push(resUrl);
@@ -500,12 +559,31 @@ export class Scene3DController {
         throw new DOMException("Superseded 3D file load", "AbortError");
       }
 
+      try {
+        this.mountNormalized(obj, 3.35, preserve);
+      } catch (err) {
+        disposeObject(obj);
+        if (err instanceof Error && /no renderable 3D geometry/i.test(err.message)) {
+          throw new Error(`"${file.name}" contains no 3D geometry.`);
+        }
+        throw err;
+      }
       this.activeId = `file:${file.name}`;
       this.activeLabel = file.name;
       this.isHead = false;
-      this.mountNormalized(obj, 3.35, preserve);
       this.resetCamera();
       return file.name;
+    } catch (err) {
+      if (this.disposed || token !== this.loadToken || (isCurrent && !isCurrent())) {
+        throw new DOMException("Superseded 3D file load", "AbortError");
+      }
+      if (err instanceof Error && /contains no 3D geometry/i.test(err.message)) {
+        throw err;
+      }
+      if ((ext === "glb" || ext === "gltf") && blockedRefs.length > 0) {
+        throw new Error("External glTF/GLB dependencies are unsupported; export as a single embedded .glb file.");
+      }
+      throw new Error(`Could not load "${file.name}". Ensure it is a valid embedded .glb, .gltf, .obj, or .stl file.`);
     } finally {
       URL.revokeObjectURL(url);
     }
@@ -564,14 +642,15 @@ export class Scene3DController {
     if (this.activeObject && this.activeObject !== this.headCache) {
       disposeObject(this.activeObject);
     }
+    let disposedHeadMats = new Set<THREE.Material>();
     if (this.headCache) {
-      disposeObject(this.headCache);
+      disposedHeadMats = disposeObject(this.headCache);
       this.headCache = null;
     }
-    if (this.headSharedMat) {
+    if (this.headSharedMat && !disposedHeadMats.has(this.headSharedMat)) {
       disposeMaterial(this.headSharedMat);
-      this.headSharedMat = null;
     }
+    this.headSharedMat = null;
     this.activeObject = null;
   }
 }

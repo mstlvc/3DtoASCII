@@ -4,6 +4,7 @@ import {
   ATLAS_CELL_W,
   ATLAS_PAD,
   buildGlyphAtlasAndLookup,
+  EDGE_CHARS,
   MAX_GLYPHS,
   resolveCharset,
 } from "./charsets";
@@ -11,6 +12,7 @@ import { packPaletteStops, PALETTES } from "./palettes";
 import { Scene3DController } from "./scene3d";
 import { MediaSourceController } from "./media";
 import {
+  embedPngTextChunk,
   exportAnsi,
   exportHtml,
   exportSvg,
@@ -19,6 +21,9 @@ import {
   type AsciiFrame,
 } from "./exporter";
 import type { AsciiSettings, GridMeta, RenderMode, SourceKind } from "./types";
+
+export const HEAD_CREDIT =
+  '"Sci Fi Head Low Poly" by Payam Tavakoli (https://sketchfab.com/3d-models/sci-fi-head-low-poly-e472fa3f74cf4ccf9266687b376c1789), licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Modified: normalized, centered, and re-lit/shaded in Model2ASCII.';
 
 const MODE_INDEX: Record<RenderMode, number> = {
   shape: 0,
@@ -45,7 +50,7 @@ const QUAD_VERT = `
 `;
 
 const GLSL_COLOR_HELPERS = `
-  /* ACES Filmic adaptation from three.js r160 (MIT). See THIRD_PARTY_NOTICES.txt. */
+  /* ACES Filmic adapted from three.js r160 (MIT) and selfshadow/ltc_code (permissive copyright notice in THIRD_PARTY_NOTICES.txt). */
   vec3 RRTAndODTFit(vec3 v) {
     vec3 a = v * (v + 0.0245786) - 0.000090537;
     vec3 b = v * (0.983729 * v + 0.4329510) + 0.238081;
@@ -118,6 +123,7 @@ const CELL_FRAG = `
 
   ${GLSL_COLOR_HELPERS}
 
+  /* Hash without Sine by David Hoskins (MIT). See THIRD_PARTY_NOTICES.txt. */
   float hash12(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * 0.1031);
     p3 += dot(p3, p3.yzx + 33.33);
@@ -137,6 +143,7 @@ const CELL_FRAG = `
     return (bayer4(0.5 * p) * 0.25 + bayer2(p));
   }
 
+  /* Interleaved Gradient Noise by Jorge Jimenez (SIGGRAPH 2014). See THIRD_PARTY_NOTICES.txt. */
   float ign(vec2 p) {
     return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
   }
@@ -359,7 +366,7 @@ const CELL_FRAG = `
     // ─── Mode 0 (Shape 6D), 1 (Edge DoG+Sobel), 4 (Classic), 5 (Matrix) ───
     else {
       float effectiveLum = uMode == 4 ? centerLum : clamp(centerLum + dogBoost * 0.85, 0.0, 1.0);
-      float edgeHit = step(uEdgeThreshold, max(edgeMag, dog * 1.45)) * step(0.08, uEdgeStrength);
+      float edgeHit = uMode == 4 ? 0.0 : step(uEdgeThreshold, max(edgeMag, dog * 1.45)) * step(0.08, uEdgeStrength);
 
       if (uMode == 1 && edgeHit > 0.5) {
         kind = 2.0;
@@ -443,7 +450,8 @@ const CELL_FRAG = `
         if (uLightBg == 0) {
           fgCol = mix(fgCol * (0.28 + vis * 1.0), vec3(0.9, 1.0, 0.94), isHead * 0.68 * step(0.12, vis));
         } else {
-          vec3 inkFade = mix(uBg, fgCol, clamp(0.22 + vis * 0.78, 0.0, 1.0));
+          vec3 inkCol = uUseSourceColor == 1 ? fgCol : rampColor(clamp(0.48 + vis * 0.52, 0.0, 1.0));
+          vec3 inkFade = mix(uBg, inkCol, clamp(0.30 + vis * 0.70, 0.0, 1.0));
           fgCol = mix(inkFade, vec3(0.04, 0.04, 0.06), isHead * 0.5 * step(0.12, vis));
         }
       } else {
@@ -454,7 +462,7 @@ const CELL_FRAG = `
         code = floor(texture2D(uShapeData, vec2(rU, 0.75)).a * 255.0 + 0.5);
       }
 
-      if (uBgTint > 0.001) {
+      if (uBgTint > 0.001 && !(uLightBg == 1 && uMode == 5 && code == 0.0)) {
         bgCol = mix(uBg, fgCol, uBgTint * (0.1 + effectiveLum * 0.45));
         bgActive = 1.0;
       }
@@ -474,7 +482,7 @@ const CELL_FRAG = `
     }
 
     if (uOutPass == 0) {
-      gl_FragColor = vec4(code / 255.0, centerLum, edgeMag, kind / 4.0);
+      gl_FragColor = vec4(code / 255.0, centerLum, 0.0, kind / 4.0);
     } else if (uOutPass == 1) {
       gl_FragColor = vec4(clamp(fgCol, 0.0, 1.0), 1.0);
     } else {
@@ -565,8 +573,9 @@ const COMPOSITE_FRAG = `
   }
 
   float sampleEdgeGlyph(float idx, vec2 localUv) {
-    vec2 uv = vec2((idx + clamp(localUv.x, 0.04, 0.96)) / 4.0, clamp(localUv.y, 0.04, 0.96));
-    return texture2D(uEdgeAtlas, uv).r;
+    vec2 pad = (uAtlasStride - uAtlasInner) * 0.5;
+    vec2 px = vec2(idx, 0.0) * uAtlasStride + pad + clamp(localUv, 0.0, 1.0) * uAtlasInner;
+    return texture2D(uEdgeAtlas, px / (vec2(${EDGE_CHARS.length}.0, 1.0) * uAtlasStride)).r;
   }
 
   float bitOn(float mask, float bitVal) {
@@ -686,7 +695,8 @@ const COMPOSITE_FRAG = `
 
 export interface EngineCallbacks {
   onMeta?: (meta: GridMeta) => void;
-  onError?: (msg: string) => void;
+  onError?: (msg: string, sticky?: boolean) => void;
+  onContextRestored?: () => void;
 }
 
 export class AsciiStudioEngine {
@@ -714,6 +724,7 @@ export class AsciiStudioEngine {
   private mediaHeight = 1;
   private mediaMirrorDefault = false;
   private lastVideoTime = -1;
+  private watchedVideo: HTMLVideoElement | null = null;
 
   private atlasTex: THREE.CanvasTexture;
   private edgeAtlasTex: THREE.CanvasTexture;
@@ -723,18 +734,29 @@ export class AsciiStudioEngine {
 
   private activeSource: SourceKind = "model3d";
   private activeSourceLabel = "head.glb";
+  private activeWebcamId = 0;
+  private pendingImportToken: number | null = null;
   private sourceToken = 0;
   private settings: AsciiSettings;
   private uiVisible = true;
   private mouse = { x: 0, y: 0 };
   private contextLost = false;
+  private viewportW = 0;
+  private viewportH = 0;
+  private viewportDpr = 1;
 
   private rafId = 0;
   private lastTs = 0;
   private elapsed = 0;
   private fpsFrames = 0;
-  private fpsTime = 0;
+  private fpsWindowStart = 0;
   private currentFps = 60;
+  private frameDirty = true;
+  private cellsDirty = true;
+  private recordingActive = false;
+  private pendingResize = false;
+  private prevCamPos = new THREE.Vector3();
+  private prevCamQuat = new THREE.Quaternion();
   private callbacks: EngineCallbacks;
   private disposed = false;
 
@@ -745,6 +767,10 @@ export class AsciiStudioEngine {
 
     const w = Math.max(2, host.clientWidth || window.innerWidth);
     const h = Math.max(2, host.clientHeight || window.innerHeight);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    this.viewportW = w;
+    this.viewportH = h;
+    this.viewportDpr = dpr;
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: false,
@@ -752,7 +778,7 @@ export class AsciiStudioEngine {
       preserveDrawingBuffer: true,
       powerPreference: "high-performance",
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(w, h);
     this.renderer.domElement.style.display = "block";
     this.renderer.domElement.style.width = "100%";
@@ -767,7 +793,10 @@ export class AsciiStudioEngine {
     // Use HalfFloatType when supported so highlights > 1.0 survive into ACES tone mapping.
     const canHalfFloat =
       this.renderer.capabilities.isWebGL2 &&
-      Boolean(this.renderer.extensions.get("EXT_color_buffer_float"));
+      Boolean(
+        this.renderer.extensions.get("EXT_color_buffer_float") ||
+          this.renderer.extensions.get("EXT_color_buffer_half_float")
+      );
     this.srcRT = new THREE.WebGLRenderTarget(
       Math.max(64, Math.floor(w * 0.75)),
       Math.max(64, Math.floor(h * 0.75)),
@@ -784,6 +813,8 @@ export class AsciiStudioEngine {
       magFilter: THREE.NearestFilter,
       format: THREE.RGBAFormat,
       type: THREE.UnsignedByteType,
+      depthBuffer: false,
+      stencilBuffer: false,
     };
     this.cellMetaRT = new THREE.WebGLRenderTarget(64, 32, cellRTParams);
     this.cellFgRT = new THREE.WebGLRenderTarget(64, 32, cellRTParams);
@@ -894,12 +925,15 @@ export class AsciiStudioEngine {
     this.scene3d
       .loadBuiltin(initialSettings.modelId)
       .then((label) => {
-        if (this.disposed || tok !== this.sourceToken) return;
+        if (this.disposed || this.activeSource !== "model3d" || !this.scene3d.hasActiveObject()) return;
+        this.frameDirty = true;
+        this.cellsDirty = true;
+        if (tok !== this.sourceToken) return;
         this.activeSourceLabel = label;
         this.emitMeta();
       })
       .catch((err) => {
-        if (this.disposed || (err instanceof DOMException && err.name === "AbortError")) return;
+        if (this.disposed || tok !== this.sourceToken || (err instanceof DOMException && err.name === "AbortError")) return;
         this.callbacks.onError?.(err instanceof Error ? err.message : "Failed to load 3D head model.");
       });
 
@@ -907,6 +941,9 @@ export class AsciiStudioEngine {
     window.addEventListener("pointermove", this.handlePointerMove);
 
     this.lastTs = performance.now();
+    this.fpsWindowStart = this.lastTs;
+    this.prevCamPos.copy(this.scene3d.camera.position);
+    this.prevCamQuat.copy(this.scene3d.camera.quaternion);
     this.rafId = requestAnimationFrame(this.tick);
   }
 
@@ -914,29 +951,109 @@ export class AsciiStudioEngine {
     return this.renderer.domElement;
   }
 
+  getCanvasContentRect(): Pick<DOMRect, "left" | "top" | "width" | "height"> {
+    const host = this.host.getBoundingClientRect();
+    if (!this.recordingActive) return host;
+    const canvas = this.getCanvas();
+    const scale = Math.min(host.width / canvas.width, host.height / canvas.height);
+    const width = canvas.width * scale;
+    const height = canvas.height * scale;
+    return {
+      left: host.left + (host.width - width) / 2,
+      top: host.top + (host.height - height) / 2,
+      width,
+      height,
+    };
+  }
+
+  hasActiveSource(): boolean {
+    return this.activeSource === "model3d" ? this.scene3d.hasActiveObject() : this.media.getActive() !== null;
+  }
+
   setUiVisible(visible: boolean): void {
     this.uiVisible = visible;
   }
 
-  private buildEdgeAtlas(): THREE.CanvasTexture {
-    const cellW = ATLAS_CELL_W;
-    const cellH = ATLAS_CELL_H;
-    const c = document.createElement("canvas");
-    c.width = cellW * 4;
-    c.height = cellH;
-    const ctx = c.getContext("2d");
-    if (ctx) {
-      ctx.fillStyle = "#000";
-      ctx.fillRect(0, 0, c.width, c.height);
-      ctx.fillStyle = "#fff";
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.font = `700 ${Math.round(cellH * 0.88)}px "JetBrains Mono", "Cascadia Mono", "Consolas", monospace`;
-      ["|", "/", "-", "\\"].forEach((ch, idx) => {
-        ctx.fillText(ch, idx * cellW + cellW / 2, cellH / 2 + 1);
-      });
+  private renderFrameImmediate(): void {
+    if (this.disposed || this.contextLost) return;
+    if (this.activeSource === "model3d") {
+      this.renderSource3D();
+    } else {
+      this.refreshVideoTextureIfNeeded();
     }
-    const tex = new THREE.CanvasTexture(c);
+    this.renderCellPasses();
+    this.renderer.render(this.compScene, this.orthoCam);
+    this.frameDirty = false;
+    this.cellsDirty = false;
+  }
+
+  setRecordingActive(active: boolean): void {
+    this.recordingActive = active;
+    if (active) {
+      this.renderFrameImmediate();
+    } else if (this.pendingResize && !this.disposed) {
+      this.pendingResize = false;
+      this.handleResize();
+    }
+  }
+
+  flushFrame(): void {
+    if (!this.disposed && !this.contextLost) {
+      this.renderFrameImmediate();
+    }
+  }
+
+  private createManagedVideoTexture(vid: HTMLVideoElement): THREE.VideoTexture {
+    let activeHandle: number | null = null;
+    let texDisposed = false;
+    const rawVid = vid as HTMLVideoElement & {
+      requestVideoFrameCallback?: (cb: VideoFrameRequestCallback) => number;
+      cancelVideoFrameCallback?: (handle: number) => void;
+    };
+    const hasOwnRvfc = Object.prototype.hasOwnProperty.call(rawVid, "requestVideoFrameCallback");
+    const origProp = rawVid.requestVideoFrameCallback;
+    const origRvfc = typeof origProp === "function" ? origProp.bind(rawVid) : null;
+    if (origRvfc) {
+      rawVid.requestVideoFrameCallback = (cb: VideoFrameRequestCallback) => {
+        if (texDisposed) return 0;
+        const id = origRvfc((now, meta) => {
+          activeHandle = null;
+          if (!texDisposed) cb(now, meta);
+        });
+        activeHandle = id;
+        return id;
+      };
+    }
+    const tex = new THREE.VideoTexture(vid);
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.colorSpace = THREE.NoColorSpace;
+    const origDispose = tex.dispose.bind(tex);
+    tex.dispose = () => {
+      texDisposed = true;
+      if (activeHandle !== null && typeof rawVid.cancelVideoFrameCallback === "function") {
+        rawVid.cancelVideoFrameCallback(activeHandle);
+        activeHandle = null;
+      }
+      if (origRvfc) {
+        if (hasOwnRvfc) rawVid.requestVideoFrameCallback = origProp;
+        else delete (rawVid as { requestVideoFrameCallback?: unknown }).requestVideoFrameCallback;
+      }
+      origDispose();
+    };
+    return tex;
+  }
+
+  private buildEdgeAtlas(): THREE.CanvasTexture {
+    const { canvas } = buildGlyphAtlasAndLookup(
+      EDGE_CHARS.join(""),
+      ATLAS_CELL_W,
+      ATLAS_CELL_H,
+      ATLAS_PAD,
+      undefined,
+      false
+    );
+    const tex = new THREE.CanvasTexture(canvas);
     tex.minFilter = THREE.LinearFilter;
     tex.magFilter = THREE.LinearFilter;
     tex.needsUpdate = true;
@@ -982,6 +1099,8 @@ export class AsciiStudioEngine {
     this.compMat.uniforms.uAtlas.value = this.atlasTex;
     this.compMat.uniforms.uAtlasGrid.value.set(cols, rows);
     this.compMat.uniforms.uAtlasStride.value.set(strideW, strideH);
+    this.frameDirty = true;
+    this.cellsDirty = true;
   }
 
   private getCellDimsPx(): [number, number] {
@@ -992,11 +1111,9 @@ export class AsciiStudioEngine {
   }
 
   private resizeCellTargets(): void {
-    const w = Math.max(2, this.host.clientWidth || window.innerWidth);
-    const h = Math.max(2, this.host.clientHeight || window.innerHeight);
     const [cw, ch] = this.getCellDimsPx();
-    const cols = Math.max(16, Math.floor(w / cw));
-    const rows = Math.max(12, Math.floor(h / ch));
+    const cols = Math.max(16, Math.floor(this.viewportW / cw));
+    const rows = Math.max(12, Math.floor(this.viewportH / ch));
     if (cols !== this.cellCols || rows !== this.cellRows) {
       this.cellCols = cols;
       this.cellRows = rows;
@@ -1013,9 +1130,7 @@ export class AsciiStudioEngine {
     if (this.activeSource === "model3d" || this.mediaWidth <= 0 || this.mediaHeight <= 0) {
       return [0, 0, 1, 1];
     }
-    const vw = Math.max(2, this.host.clientWidth || window.innerWidth);
-    const vh = Math.max(2, this.host.clientHeight || window.innerHeight);
-    const dstAspect = vw / vh;
+    const dstAspect = this.viewportW / this.viewportH;
     const srcAspect = this.mediaWidth / this.mediaHeight;
     let rw = 1;
     let rh = 1;
@@ -1073,6 +1188,8 @@ export class AsciiStudioEngine {
     fu.uGlow.value = this.settings.glow;
     fu.uScanlines.value = this.settings.scanlines;
     fu.uSplit.value = this.settings.showSourceSplit;
+    this.frameDirty = true;
+    this.cellsDirty = true;
   }
 
   private replaceMediaTexture(nextTex: THREE.Texture | null, width: number, height: number, mirrorDefault: boolean): void {
@@ -1089,9 +1206,17 @@ export class AsciiStudioEngine {
 
   updateSettings(next: AsciiSettings): void {
     const cellChanged = next.cellSize !== this.settings.cellSize || next.mode !== this.settings.mode;
+    const pauseChanged = next.paused !== this.settings.paused;
     const prevCols = this.cellCols;
     const prevRows = this.cellRows;
     this.settings = { ...next };
+    if (pauseChanged && this.activeSource === "webcam") {
+      const vid = this.media.getVideo();
+      if (vid) {
+        if (next.paused) vid.pause();
+        else void vid.play().catch(() => {});
+      }
+    }
     this.rebuildAtlas(false);
     if (cellChanged) this.resizeCellTargets();
     this.syncUniforms();
@@ -1112,6 +1237,8 @@ export class AsciiStudioEngine {
       throw err;
     }
     if (!isCurrent()) throw new DOMException("Superseded model load", "AbortError");
+    this.activeWebcamId++;
+    this.watchVideo(null);
     this.media.clear();
     this.replaceMediaTexture(null, 1, 1, false);
     this.activeSource = "model3d";
@@ -1150,10 +1277,29 @@ export class AsciiStudioEngine {
     const tok = ++this.sourceToken;
     const isCurrent = () => !this.disposed && tok === this.sourceToken;
 
-    if (is3d) {
-      this.media.cancelPending();
-      const label = await this.scene3d.loadFile(file, isCurrent);
+    this.pendingImportToken = tok;
+    let label: string;
+    try {
+      if (is3d) {
+        this.media.cancelPending();
+        label = await this.scene3d.loadFile(file, isCurrent);
+      } else if (isVideo) {
+        label = await this.media.loadVideoFile(file, isCurrent, () => !this.settings.paused);
+      } else {
+        label = await this.media.loadImageFile(file, undefined, isCurrent);
+      }
+    } catch (err) {
       if (!isCurrent()) throw new DOMException("Superseded file load", "AbortError");
+      this.restoreDefaultModelIfEmpty(tok);
+      throw err;
+    } finally {
+      if (this.pendingImportToken === tok) this.pendingImportToken = null;
+    }
+    if (!isCurrent()) throw new DOMException("Superseded file load", "AbortError");
+    this.activeWebcamId++;
+
+    if (is3d) {
+      this.watchVideo(null);
       this.media.clear();
       this.replaceMediaTexture(null, 1, 1, false);
       this.activeSource = "model3d";
@@ -1163,16 +1309,13 @@ export class AsciiStudioEngine {
       return { kind: "model3d", label };
     }
 
+    this.scene3d.cancelPendingLoad();
     if (isVideo) {
-      const label = await this.media.loadVideoFile(file, isCurrent);
-      if (!isCurrent()) throw new DOMException("Superseded video load", "AbortError");
-      this.scene3d.cancelPendingLoad();
       const active = this.media.getActive();
       if (!active) throw new Error("Video frame unavailable.");
-      const tex = new THREE.VideoTexture(active.source as HTMLVideoElement);
-      tex.minFilter = THREE.LinearFilter;
-      tex.magFilter = THREE.LinearFilter;
-      tex.colorSpace = THREE.NoColorSpace;
+      const vidEl = active.source as HTMLVideoElement;
+      const tex = this.createManagedVideoTexture(vidEl);
+      this.watchVideo(vidEl);
       this.replaceMediaTexture(tex, active.width, active.height, false);
       this.activeSource = "video";
       this.activeSourceLabel = label;
@@ -1181,9 +1324,7 @@ export class AsciiStudioEngine {
       return { kind: "video", label };
     }
 
-    const label = await this.media.loadImageFile(file, undefined, isCurrent);
-    if (!isCurrent()) throw new DOMException("Superseded image load", "AbortError");
-    this.scene3d.cancelPendingLoad();
+    this.watchVideo(null);
     this.commitImageTexture(label);
     return { kind: "image", label };
   }
@@ -1191,17 +1332,40 @@ export class AsciiStudioEngine {
   async loadImageBlob(blob: Blob, label = "clipboard.png"): Promise<string> {
     const tok = ++this.sourceToken;
     const isCurrent = () => !this.disposed && tok === this.sourceToken;
-    const name = await this.media.loadImageFile(blob, label, isCurrent);
+    this.pendingImportToken = tok;
+    let name: string;
+    try {
+      name = await this.media.loadImageFile(blob, label, isCurrent);
+    } catch (err) {
+      if (!isCurrent()) throw new DOMException("Superseded paste load", "AbortError");
+      this.restoreDefaultModelIfEmpty(tok);
+      throw err;
+    } finally {
+      if (this.pendingImportToken === tok) this.pendingImportToken = null;
+    }
     if (!isCurrent()) throw new DOMException("Superseded paste load", "AbortError");
     this.scene3d.cancelPendingLoad();
+    this.activeWebcamId++;
+    this.watchVideo(null);
     this.commitImageTexture(name);
     return name;
   }
 
-  async startWebcam(): Promise<string> {
+  async startWebcam(onEnded?: () => void): Promise<string> {
     const tok = ++this.sourceToken;
     const isCurrent = () => !this.disposed && tok === this.sourceToken;
-    const label = await this.media.startWebcam(isCurrent);
+    const camId = ++this.activeWebcamId;
+    let label: string;
+    try {
+      label = await this.media.startWebcam(isCurrent, onEnded ? () => {
+        if (!this.disposed && this.activeSource === "webcam" && this.activeWebcamId === camId) {
+          onEnded();
+        }
+      } : undefined);
+    } catch (err) {
+      this.restoreDefaultModelIfEmpty(tok);
+      throw err;
+    }
     if (!isCurrent()) {
       this.media.releaseIfWebcam();
       throw new DOMException("Superseded webcam request", "AbortError");
@@ -1210,12 +1374,16 @@ export class AsciiStudioEngine {
     const active = this.media.getActive();
     if (!active) {
       this.media.releaseIfWebcam();
+      this.restoreDefaultModelIfEmpty(tok);
       throw new Error("Webcam video stream unavailable.");
     }
-    const tex = new THREE.VideoTexture(active.source as HTMLVideoElement);
-    tex.minFilter = THREE.LinearFilter;
-    tex.magFilter = THREE.LinearFilter;
-    tex.colorSpace = THREE.NoColorSpace;
+    const vidEl = active.source as HTMLVideoElement;
+    const tex = this.createManagedVideoTexture(vidEl);
+    if (this.settings.paused) {
+      vidEl.pause();
+      tex.needsUpdate = true;
+    }
+    this.watchVideo(vidEl);
     this.replaceMediaTexture(tex, active.width, active.height, true);
     this.activeSource = "webcam";
     this.activeSourceLabel = label;
@@ -1227,13 +1395,43 @@ export class AsciiStudioEngine {
   nudgeCamera(dAzimuth: number, dPolar: number, dZoomFactor: number): void {
     if (this.activeSource === "model3d") {
       this.scene3d.nudgeCamera(dAzimuth, dPolar, dZoomFactor);
+      this.frameDirty = true;
     }
   }
 
-  stopMediaReturnTo3D(): void {
-    const tok = ++this.sourceToken;
-    const isCurrent = () => !this.disposed && tok === this.sourceToken;
-    this.media.clear();
+  private restoreDefaultModelIfEmpty(tok: number): void {
+    if (
+      this.disposed ||
+      tok !== this.sourceToken ||
+      this.activeSource !== "model3d" ||
+      this.scene3d.hasActiveObject()
+    ) {
+      return;
+    }
+    const isCurrent = () => !this.disposed && tok === this.sourceToken && this.activeSource === "model3d";
+    this.activeSourceLabel = this.settings.modelId === "head" ? "head.glb" : this.settings.modelId;
+    this.syncUniforms();
+    this.emitMeta();
+    this.scene3d
+      .loadBuiltin(this.settings.modelId, isCurrent)
+      .then((label) => {
+        if (!isCurrent()) return;
+        this.activeSourceLabel = label;
+        this.frameDirty = true;
+        this.cellsDirty = true;
+        this.emitMeta();
+      })
+      .catch((err) => {
+        if (!isCurrent() || (err instanceof DOMException && err.name === "AbortError")) return;
+        this.callbacks.onError?.(err instanceof Error ? err.message : "Failed to load 3D model.");
+      });
+  }
+
+  retireDisconnectedWebcam(): void {
+    // Retire the ended camera stream without canceling an unrelated pending import.
+    this.activeWebcamId++;
+    this.watchVideo(null);
+    this.media.releaseIfWebcam();
     this.replaceMediaTexture(null, 1, 1, false);
     this.activeSource = "model3d";
     if (this.scene3d.hasActiveObject()) {
@@ -1245,21 +1443,70 @@ export class AsciiStudioEngine {
     this.activeSourceLabel = this.settings.modelId === "head" ? "head.glb" : this.settings.modelId;
     this.syncUniforms();
     this.emitMeta();
-    this.scene3d
-      .loadBuiltin(this.settings.modelId, isCurrent)
-      .then((label) => {
-        if (!isCurrent()) return;
-        this.activeSourceLabel = label;
-        this.emitMeta();
-      })
-      .catch((err) => {
-        if (!isCurrent() || (err instanceof DOMException && err.name === "AbortError")) return;
-        this.callbacks.onError?.(err instanceof Error ? err.message : "Failed to load 3D model.");
-      });
+    if (this.pendingImportToken !== this.sourceToken) this.restoreDefaultModelIfEmpty(this.sourceToken);
+  }
+
+  stopMediaReturnTo3D(): void {
+    const tok = ++this.sourceToken;
+    this.activeWebcamId++;
+    this.watchVideo(null);
+    this.media.clear();
+    this.replaceMediaTexture(null, 1, 1, false);
+    this.activeSource = "model3d";
+    if (this.scene3d.hasActiveObject()) {
+      this.activeSourceLabel = this.scene3d.getActiveLabel();
+      this.syncUniforms();
+      this.emitMeta();
+      return;
+    }
+    this.restoreDefaultModelIfEmpty(tok);
   }
 
   resetCamera(): void {
     this.scene3d.resetCamera();
+    this.frameDirty = true;
+  }
+
+  private renderSource3D(): void {
+    this.renderer.setClearColor(0x000000, 0);
+    this.renderer.setRenderTarget(this.srcRT);
+    this.renderer.render(this.scene3d.scene, this.scene3d.camera);
+    this.renderer.setRenderTarget(null);
+    this.renderer.setClearColor(0x000000, 1);
+  }
+
+  resize(): void {
+    if (!this.disposed) this.handleResize();
+  }
+
+  private handleVideoSeeked = (): void => {
+    this.lastVideoTime = -1;
+    this.frameDirty = true;
+  };
+
+  private watchVideo(vid: HTMLVideoElement | null): void {
+    if (this.watchedVideo === vid) return;
+    if (this.watchedVideo) {
+      this.watchedVideo.removeEventListener("seeked", this.handleVideoSeeked);
+    }
+    this.watchedVideo = vid;
+    if (vid) {
+      vid.addEventListener("seeked", this.handleVideoSeeked);
+    }
+  }
+
+  private refreshVideoTextureIfNeeded(): boolean {
+    if (this.activeSource !== "video" && this.activeSource !== "webcam") return false;
+    if (this.settings.paused && this.activeSource === "webcam") return false;
+    const vid = this.media.getVideo();
+    if (!vid || !(this.mediaTex instanceof THREE.VideoTexture)) return false;
+    if (vid.seeking || vid.readyState < 2) return false;
+    if (vid.currentTime !== this.lastVideoTime) {
+      this.lastVideoTime = vid.currentTime;
+      this.mediaTex.needsUpdate = true;
+      return true;
+    }
+    return false;
   }
 
   private renderCellPasses(includeBg = this.settings.bgTint > 0.001 || this.settings.mode === "blocks"): void {
@@ -1288,6 +1535,11 @@ export class AsciiStudioEngine {
     if (this.contextLost) {
       throw new Error("WebGL context is lost — wait for restore before exporting.");
     }
+    if (this.activeSource === "model3d") {
+      this.renderSource3D();
+    } else {
+      this.refreshVideoTextureIfNeeded();
+    }
     this.renderCellPasses(true);
     const len = this.cellCols * this.cellRows * 4;
     const meta = new Uint8Array(len);
@@ -1307,28 +1559,39 @@ export class AsciiStudioEngine {
     );
   }
 
-  exportCurrent(format: "txt" | "ansi" | "svg" | "html"): string {
+  private isBuiltinHead(): boolean {
+    return this.activeSource === "model3d" && this.activeSourceLabel === "head.glb" && this.scene3d.isBuiltinHead();
+  }
+
+  exportCurrent(format: "txt" | "ansi" | "svg" | "html", credit?: string): string {
     const frame = this.buildCurrentExportFrame();
     if (format === "txt") return exportTxt(frame);
     if (format === "ansi") return exportAnsi(frame);
+    const attribution = this.isBuiltinHead() ? credit ?? HEAD_CREDIT : undefined;
     if (format === "svg") {
-      const [cw, ch] = this.getCellDimsPx();
-      const scale = 12 / Math.max(1, ch);
-      return exportSvg(frame, cw * scale, ch * scale);
+      const actualCw = this.viewportW / this.cellCols;
+      const actualCh = this.viewportH / this.cellRows;
+      const scale = 12 / Math.max(1, actualCh);
+      return exportSvg(frame, actualCw * scale, actualCh * scale, attribution);
     }
-    return exportHtml(frame);
+    return exportHtml(frame, undefined, attribution);
   }
 
-  capturePngBlob(): Promise<Blob> {
+  async capturePngBlob(): Promise<Blob> {
     if (this.contextLost) {
-      return Promise.reject(new Error("WebGL context is lost — wait for restore before capturing PNG."));
+      throw new Error("WebGL context is lost — wait for restore before capturing PNG.");
     }
-    return new Promise((resolve, reject) => {
+    if (this.frameDirty) this.renderFrameImmediate();
+    const head = this.isBuiltinHead();
+    const png = await new Promise<Blob>((resolve, reject) => {
       this.renderer.domElement.toBlob((blob) => {
         if (blob) resolve(blob);
         else reject(new Error("PNG capture failed."));
       }, "image/png");
     });
+    if (!head) return png;
+    const bytes = embedPngTextChunk(new Uint8Array(await png.arrayBuffer()), "Copyright", HEAD_CREDIT);
+    return new Blob([bytes], { type: "image/png" });
   }
 
   private emitMeta(): void {
@@ -1343,7 +1606,7 @@ export class AsciiStudioEngine {
   private handleContextLost = (e: Event): void => {
     e.preventDefault();
     this.contextLost = true;
-    this.callbacks.onError?.("WebGL context lost — waiting to restore.");
+    this.callbacks.onError?.("WebGL context lost — waiting to restore.", true);
   };
 
   private handleContextRestored = (): void => {
@@ -1355,12 +1618,28 @@ export class AsciiStudioEngine {
     }
     this.rebuildAtlas(true);
     this.syncUniforms();
+    this.handleResize();
+    this.renderFrameImmediate();
+    this.callbacks.onContextRestored?.();
   };
 
   private handleResize = (): void => {
+    if (this.recordingActive) {
+      this.pendingResize = true;
+      return;
+    }
+    if (this.contextLost) return;
     const w = Math.max(2, this.host.clientWidth || window.innerWidth);
     const h = Math.max(2, this.host.clientHeight || window.innerHeight);
-    this.renderer.setSize(w, h);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    if (w === this.viewportW && h === this.viewportH && dpr === this.viewportDpr) {
+      return;
+    }
+    this.viewportW = w;
+    this.viewportH = h;
+    this.viewportDpr = dpr;
+    this.renderer.setPixelRatio(dpr);
+    this.renderer.setSize(w, h, false);
     this.scene3d.setAspect(w / h);
     this.srcRT.setSize(
       Math.max(64, Math.floor(w * 0.75)),
@@ -1369,6 +1648,7 @@ export class AsciiStudioEngine {
     this.compMat.uniforms.uResolution.value.set(w, h);
     this.resizeCellTargets();
     this.syncUniforms();
+    this.renderFrameImmediate();
     this.emitMeta();
   };
 
@@ -1394,35 +1674,48 @@ export class AsciiStudioEngine {
       this.elapsed += delta;
     }
 
+    let needCells = this.cellsDirty || this.settings.mode === "matrix";
     if (this.activeSource === "model3d") {
       const trackedX = this.settings.flipX ? -this.mouse.x : this.mouse.x;
       this.scene3d.update(delta, trackedX, this.mouse.y, this.settings);
-      this.renderer.setClearColor(0x000000, 0);
-      this.renderer.setRenderTarget(this.srcRT);
-      this.renderer.clear();
-      this.renderer.render(this.scene3d.scene, this.scene3d.camera);
-      this.renderer.setRenderTarget(null);
-      this.renderer.setClearColor(0x000000, 1);
-    } else if (this.activeSource === "video" || this.activeSource === "webcam") {
-      const vid = this.media.getVideo();
-      if (vid && this.mediaTex instanceof THREE.VideoTexture && vid.currentTime !== this.lastVideoTime) {
-        this.lastVideoTime = vid.currentTime;
-        this.mediaTex.needsUpdate = true;
+      const camMoved =
+        this.scene3d.camera.position.distanceToSquared(this.prevCamPos) > 1e-8 ||
+        1 - Math.abs(this.scene3d.camera.quaternion.dot(this.prevCamQuat)) > 1e-8;
+      if (this.settings.paused && !this.frameDirty && !camMoved && !this.recordingActive) {
+        this.fpsWindowStart = ts;
+        this.fpsFrames = 0;
+        return;
+      }
+      this.prevCamPos.copy(this.scene3d.camera.position);
+      this.prevCamQuat.copy(this.scene3d.camera.quaternion);
+      this.renderSource3D();
+      if (!this.settings.paused || camMoved || this.frameDirty) needCells = true;
+    } else {
+      const videoUpdated = this.refreshVideoTextureIfNeeded();
+      if (videoUpdated) needCells = true;
+      if (this.settings.paused && !this.frameDirty && !videoUpdated && !this.recordingActive) {
+        this.fpsWindowStart = ts;
+        this.fpsFrames = 0;
+        return;
       }
     }
 
+    this.frameDirty = false;
     this.cellMat.uniforms.uTime.value = this.elapsed;
     this.compMat.uniforms.uTime.value = this.elapsed;
 
-    this.renderCellPasses();
+    if (needCells) {
+      this.renderCellPasses();
+      this.cellsDirty = false;
+    }
     this.renderer.render(this.compScene, this.orthoCam);
 
     this.fpsFrames++;
-    this.fpsTime += delta;
-    if (this.fpsTime >= 0.5) {
-      this.currentFps = Math.round(this.fpsFrames / this.fpsTime);
+    const wallElapsed = (ts - this.fpsWindowStart) / 1000;
+    if (wallElapsed >= 0.5) {
+      this.currentFps = Math.max(1, Math.round(this.fpsFrames / wallElapsed));
       this.fpsFrames = 0;
-      this.fpsTime = 0;
+      this.fpsWindowStart = ts;
       if (this.uiVisible) this.emitMeta();
     }
   };
@@ -1435,6 +1728,7 @@ export class AsciiStudioEngine {
     window.removeEventListener("pointermove", this.handlePointerMove);
     this.renderer.domElement.removeEventListener("webglcontextlost", this.handleContextLost);
     this.renderer.domElement.removeEventListener("webglcontextrestored", this.handleContextRestored);
+    this.watchVideo(null);
     this.media.clear();
     this.replaceMediaTexture(null, 1, 1, false);
     this.scene3d.dispose();

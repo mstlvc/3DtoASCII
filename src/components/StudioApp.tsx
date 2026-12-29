@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
-import { AsciiStudioEngine } from "../engine/renderer";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { AsciiStudioEngine, HEAD_CREDIT } from "../engine/renderer";
 import { CHARSETS, MAX_GLYPHS } from "../engine/charsets";
 import { PALETTE_LIST, PALETTES } from "../engine/palettes";
 import { CanvasRecorder, downloadBlob } from "../engine/exporter";
@@ -59,7 +59,6 @@ function SliderField({
   max,
   step,
   format,
-  ariaLabel,
   inputRef,
   onChange,
 }: {
@@ -69,7 +68,6 @@ function SliderField({
   max: number;
   step: number;
   format?: (v: number) => string;
-  ariaLabel?: string;
   inputRef?: React.RefObject<HTMLInputElement>;
   onChange: (v: number) => void;
 }) {
@@ -85,7 +83,7 @@ function SliderField({
         id={id}
         type="range"
         className="range"
-        aria-label={ariaLabel ?? label}
+        aria-label={label}
         min={min}
         max={max}
         step={step}
@@ -102,6 +100,14 @@ function formatClock(sec: number): string {
   return `${m}:${String(s % 60).padStart(2, "0")}`;
 }
 
+const REDUCED_MOTION = "(prefers-reduced-motion: reduce)";
+
+function getInitialSettings(): AsciiSettings {
+  return typeof window !== "undefined" && window.matchMedia?.(REDUCED_MOTION).matches
+    ? { ...DEFAULT_SETTINGS, paused: true }
+    : DEFAULT_SETTINGS;
+}
+
 export default function StudioApp() {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<AsciiStudioEngine | null>(null);
@@ -113,14 +119,25 @@ export default function StudioApp() {
   const splitSliderRef = useRef<HTMLInputElement | null>(null);
   const presetDockRef = useRef<HTMLElement | null>(null);
   const stoppingRecRef = useRef(false);
-  const toastKindRef = useRef<"mode" | "other">("other");
+  const playTokenRef = useRef(0);
+  const toastKindRef = useRef<"mode" | "source" | "other">("other");
+  const inspectorScrollRef = useRef<HTMLDivElement | null>(null);
   const inspectorId = useId();
   const charsetSelectId = useId();
   const customCharsId = useId();
   const ditherLabelId = useId();
   const lightLabelId = useId();
 
-  const [settings, setSettings] = useState<AsciiSettings>(DEFAULT_SETTINGS);
+  const initialSettingsRef = useRef<AsciiSettings | null>(null);
+  if (initialSettingsRef.current === null) {
+    initialSettingsRef.current = getInitialSettings();
+  }
+  const [settings, setSettings] = useState<AsciiSettings>(initialSettingsRef.current);
+  const pausedRef = useRef(settings.paused);
+  const modeRef = useRef(settings.mode);
+  const recordedHeadRef = useRef(false);
+  const [splitRect, setSplitRect] = useState<ReturnType<AsciiStudioEngine["getCanvasContentRect"]> | null>(null);
+  const splitVisible = settings.showSourceSplit > 0.005;
   const [activeBuiltinModel, setActiveBuiltinModel] = useState<BuiltinModelId | null>(DEFAULT_SETTINGS.modelId);
   const [activePreset, setActivePreset] = useState<string>("prism-sculpt");
   const [panelOpen, setPanelOpen] = useState<boolean>(() =>
@@ -130,21 +147,51 @@ export default function StudioApp() {
   const [sourceKind, setSourceKind] = useState<SourceKind>("model3d");
   const [meta, setMeta] = useState<GridMeta>({ cols: 0, rows: 0, fps: 0, sourceLabel: "head.glb" });
   const [dragging, setDragging] = useState(false);
-  const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(null);
+  const [toast, setToast] = useState<{
+    msg: string;
+    error?: boolean;
+    sticky?: boolean;
+    action?: { label: string; onClick: () => void };
+  } | null>(null);
   const [recording, setRecording] = useState(false);
   const [recSecs, setRecSecs] = useState(0);
   const [videoTime, setVideoTime] = useState({ cur: 0, dur: 0, paused: false });
   const [webglError, setWebglError] = useState<string | null>(null);
+  const [inspectorHasMore, setInspectorHasMore] = useState(false);
 
-  const showToast = useCallback((msg: string, error = false, kind: "mode" | "other" = "other") => {
-    toastKindRef.current = kind;
-    setToast({ msg, error });
+  const scheduleToastClear = useCallback((ms: number) => {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), error ? 3600 : 2600);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), ms);
   }, []);
 
-  const clearModeToast = useCallback(() => {
-    if (toastKindRef.current !== "mode") return;
+  const pauseToastClear = useCallback(() => {
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+  }, []);
+
+  const showToast = useCallback(
+    (
+      msg: string,
+      error = false,
+      kind: "mode" | "source" | "other" = "other",
+      action?: { label: string; onClick: () => void },
+      sticky = false
+    ) => {
+      toastKindRef.current = kind;
+      setToast({ msg, error, sticky, action });
+      pauseToastClear();
+      if (!sticky) {
+        const durationMs = action ? 5500 : error ? 3600 : 2600;
+        scheduleToastClear(durationMs);
+      }
+    },
+    [pauseToastClear, scheduleToastClear]
+  );
+
+  const clearToastByKind = useCallback((kind: "mode" | "source") => {
+    if (toastKindRef.current !== kind) return;
     if (toastTimerRef.current) {
       window.clearTimeout(toastTimerRef.current);
       toastTimerRef.current = null;
@@ -152,6 +199,9 @@ export default function StudioApp() {
     toastKindRef.current = "other";
     setToast(null);
   }, []);
+
+  const clearModeToast = useCallback(() => clearToastByKind("mode"), [clearToastByKind]);
+  const clearSourceToast = useCallback(() => clearToastByKind("source"), [clearToastByKind]);
 
   const patch = useCallback(
     (partial: Partial<AsciiSettings>) => {
@@ -172,14 +222,14 @@ export default function StudioApp() {
     const host = hostRef.current;
     if (!host) return;
     try {
-      const engine = new AsciiStudioEngine(host, DEFAULT_SETTINGS, {
+      const engine = new AsciiStudioEngine(host, initialSettingsRef.current ?? DEFAULT_SETTINGS, {
         onMeta: (m) => setMeta(m),
-        onError: (msg) => showToast(msg, true),
+        onError: (msg, sticky) => showToast(msg, true, "other", undefined, sticky),
+        onContextRestored: () => showToast("WebGL restored"),
       });
       engineRef.current = engine;
       setWebglError(null);
       return () => {
-        recorderRef.current?.abort();
         engine.dispose();
         engineRef.current = null;
       };
@@ -194,14 +244,42 @@ export default function StudioApp() {
   }, [showToast]);
 
   // Sync settings to engine
-  useEffect(() => {
+  useLayoutEffect(() => {
+    pausedRef.current = settings.paused;
+    modeRef.current = settings.mode;
     engineRef.current?.updateSettings(settings);
   }, [settings]);
+
+  useEffect(() => {
+    if (recording && sourceKind === "model3d" && activeBuiltinModel === "head") {
+      recordedHeadRef.current = true;
+    }
+  }, [recording, sourceKind, activeBuiltinModel]);
 
   // Let engine suppress periodic FPS meta emits while UI chrome is hidden
   useEffect(() => {
     engineRef.current?.setUiVisible(uiVisible);
   }, [uiVisible]);
+
+  // Synchronously resize and repaint before the browser paints when layout changes
+  useLayoutEffect(() => {
+    engineRef.current?.resize();
+  }, [panelOpen, uiVisible]);
+
+  useLayoutEffect(() => {
+    const host = hostRef.current;
+    const engine = engineRef.current;
+    if (!splitVisible || !host || !engine) return;
+    const measure = () => setSplitRect(engine.getCanvasContentRect());
+    measure();
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
+    observer?.observe(host);
+    window.addEventListener("resize", measure);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [splitVisible, panelOpen, uiVisible, recording]);
 
   // Track video playback clock when a video file is loaded (skip redundant renders when unchanged).
   useEffect(() => {
@@ -235,19 +313,34 @@ export default function StudioApp() {
     if (dock) {
       dock.dataset.moreRight = dock.scrollLeft + dock.clientWidth < dock.scrollWidth - 2 ? "true" : "false";
     }
+    const scroller = inspectorScrollRef.current;
+    if (scroller) {
+      const container = scroller.clientHeight < scroller.scrollHeight - 2 ? scroller : scroller.parentElement;
+      if (container) {
+        setInspectorHasMore(container.scrollTop + container.clientHeight < container.scrollHeight - 4);
+      } else {
+        setInspectorHasMore(false);
+      }
+    } else {
+      setInspectorHasMore(false);
+    }
   }, []);
 
   useEffect(() => {
     const raf = window.requestAnimationFrame(syncOverflow);
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncOverflow) : null;
     if (ro && presetDockRef.current) ro.observe(presetDockRef.current);
+    if (ro && inspectorScrollRef.current) {
+      ro.observe(inspectorScrollRef.current);
+      if (inspectorScrollRef.current.parentElement) ro.observe(inspectorScrollRef.current.parentElement);
+    }
     window.addEventListener("resize", syncOverflow);
     return () => {
       window.cancelAnimationFrame(raf);
       ro?.disconnect();
       window.removeEventListener("resize", syncOverflow);
     };
-  }, [panelOpen, uiVisible, syncOverflow]);
+  }, [panelOpen, uiVisible, settings.mode, settings.palette, settings.charset, sourceKind, syncOverflow]);
 
   const handleFile = useCallback(
     async (file: File) => {
@@ -255,17 +348,30 @@ export default function StudioApp() {
       if (!engine) return;
       try {
         const res = await engine.loadAnyFile(file);
+        playTokenRef.current++;
         setSourceKind(res.kind);
         if (res.kind === "model3d") setActiveBuiltinModel(null);
-        setSettings((prev) => ({ ...prev, paused: false }));
-        setVideoTime({ cur: 0, dur: 0, paused: false });
-        showToast(`Loaded ${res.label}`);
+        const vid = res.kind === "video" ? engine.media.getVideo() : null;
+        if (vid && pausedRef.current) vid.pause();
+        const vidPaused = vid ? vid.paused : false;
+        const vidDur = vid && Number.isFinite(vid.duration) ? vid.duration : 0;
+        if (vidPaused) setSettings((prev) => ({ ...prev, paused: true }));
+        setVideoTime({ cur: 0, dur: vidDur, paused: vidPaused });
+        showToast(
+          res.kind === "video" && vidPaused
+            ? `Loaded ${res.label} — click Play to start`
+            : `Loaded ${res.label}`,
+          false,
+          "source"
+        );
       } catch (err) {
         if (isAbortError(err)) return;
-        showToast(err instanceof Error ? err.message : "Failed to load file", true);
+        const message = err instanceof Error ? err.message : "Failed to load file.";
+        const keptView = sourceKind !== "model3d" || engine.hasActiveSource();
+        showToast(keptView ? `${message} Kept current view.` : message, true);
       }
     },
-    [showToast]
+    [showToast, sourceKind]
   );
 
   // Drag & drop + clipboard image paste
@@ -307,9 +413,9 @@ export default function StudioApp() {
             engineRef.current
               ?.loadImageBlob(blob, "clipboard.png")
               .then(() => {
+                playTokenRef.current++;
                 setSourceKind("image");
-                setSettings((prev) => ({ ...prev, paused: false }));
-                showToast("Loaded pasted image");
+                showToast("Loaded pasted image", false, "source");
               })
               .catch((err) => {
                 if (isAbortError(err)) return;
@@ -337,16 +443,44 @@ export default function StudioApp() {
 
   const setPausedState = useCallback(
     (nextPaused: boolean) => {
-      setSettings((prev) => ({ ...prev, paused: nextPaused }));
+      const token = ++playTokenRef.current;
       const vid = engineRef.current?.media.getVideo();
       if (vid && sourceKind === "video") {
-        if (nextPaused) vid.pause();
-        else void vid.play().catch(() => {});
-        setVideoTime((vt) => ({ ...vt, paused: nextPaused }));
+        if (nextPaused) {
+          vid.pause();
+          setSettings((prev) => ({ ...prev, paused: true }));
+          setVideoTime((vt) => ({ ...vt, paused: true }));
+        } else {
+          setSettings((prev) => ({ ...prev, paused: false }));
+          setVideoTime((vt) => ({ ...vt, paused: false }));
+          void vid.play().catch((err) => {
+            if (
+              playTokenRef.current !== token ||
+              engineRef.current?.media.getVideo() !== vid ||
+              isAbortError(err)
+            ) {
+              return;
+            }
+            setSettings((prev) => ({ ...prev, paused: true }));
+            setVideoTime((vt) => ({ ...vt, paused: true }));
+            showToast(err instanceof Error ? `Playback failed: ${err.message}` : "Playback blocked — click Play.", true);
+          });
+        }
+        return;
       }
+      setSettings((prev) => ({ ...prev, paused: nextPaused }));
     },
-    [sourceKind]
+    [showToast, sourceKind]
   );
+
+  useEffect(() => {
+    const preference = window.matchMedia?.(REDUCED_MOTION);
+    const onChange = (event: MediaQueryListEvent) => {
+      if (event.matches) setPausedState(true);
+    };
+    preference?.addEventListener("change", onChange);
+    return () => preference?.removeEventListener("change", onChange);
+  }, [setPausedState]);
 
   const applyPreset = (id: string) => {
     const p = STUDIO_PRESETS.find((x) => x.id === id);
@@ -364,9 +498,11 @@ export default function StudioApp() {
   const selectModel = async (id: BuiltinModelId) => {
     try {
       await engineRef.current?.selectBuiltinModel(id);
+      playTokenRef.current++;
+      clearSourceToast();
       setSourceKind("model3d");
       setActiveBuiltinModel(id);
-      setSettings((prev) => ({ ...prev, modelId: id, paused: false }));
+      setSettings((prev) => ({ ...prev, modelId: id }));
     } catch (err) {
       if (isAbortError(err)) return;
       showToast(err instanceof Error ? err.message : "Could not load model", true);
@@ -374,10 +510,10 @@ export default function StudioApp() {
   };
 
   const stopWebcam = useCallback(() => {
+    playTokenRef.current++;
     engineRef.current?.stopMediaReturnTo3D();
     setSourceKind("model3d");
-    setSettings((prev) => ({ ...prev, paused: false }));
-    showToast("Returned to 3D model");
+    showToast("Returned to 3D model", false, "source");
   }, [showToast]);
 
   const toggleWebcam = async () => {
@@ -388,15 +524,29 @@ export default function StudioApp() {
       return;
     }
     try {
-      await engine.startWebcam();
+      await engine.startWebcam(() => {
+        playTokenRef.current++;
+        engine.retireDisconnectedWebcam();
+        setSourceKind("model3d");
+        showToast("Webcam disconnected — returned to 3D model.", true, "source");
+      });
+      playTokenRef.current++;
       setSourceKind("webcam");
-      setSettings((prev) => ({ ...prev, paused: false }));
-      showToast("Webcam live");
+      showToast(engine.media.getVideo()?.paused ? "Webcam paused" : "Webcam live", false, "source");
     } catch (err) {
       if (isAbortError(err)) return;
       showToast(err instanceof Error ? err.message : "Webcam permission denied", true);
     }
   };
+
+  const copyHeadCredit = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(HEAD_CREDIT);
+      showToast("Copied CC BY 4.0 credit");
+    } catch {
+      showToast("Clipboard unavailable — credit linked in panel", true);
+    }
+  }, [showToast]);
 
   const copyExport = async (fmt: "txt" | "ansi") => {
     const engine = engineRef.current;
@@ -404,7 +554,15 @@ export default function StudioApp() {
     try {
       const out = engine.exportCurrent(fmt);
       await navigator.clipboard.writeText(out);
-      showToast(`Copied ${fmt.toUpperCase()} (${out.length.toLocaleString()} chars)`);
+      const isHead = sourceKind === "model3d" && activeBuiltinModel === "head";
+      showToast(
+        isHead
+          ? `Copied ${fmt.toUpperCase()} — Head: Payam Tavakoli (CC BY 4.0)`
+          : `Copied ${fmt.toUpperCase()} (${out.length.toLocaleString()} chars)`,
+        false,
+        "other",
+        isHead ? { label: "Copy credit", onClick: () => void copyHeadCredit() } : undefined
+      );
     } catch {
       showToast("Clipboard unavailable — use download instead", true);
     }
@@ -429,7 +587,14 @@ export default function StudioApp() {
               : "text/plain;charset=utf-8";
         downloadBlob(text, `${stem}.${ext}`, mime);
       }
-      showToast(`Saved .${fmt === "ansi" ? "ans" : fmt}`);
+      const extLabel = fmt === "ansi" ? "ans" : fmt;
+      const needsCreditToast = (fmt === "txt" || fmt === "ansi") && sourceKind === "model3d" && activeBuiltinModel === "head";
+      showToast(
+        needsCreditToast ? `Saved .${extLabel} — Head: Payam Tavakoli (CC BY 4.0)` : `Saved .${extLabel}`,
+        false,
+        "other",
+        needsCreditToast ? { label: "Copy credit", onClick: () => void copyHeadCredit() } : undefined
+      );
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Export failed", true);
     }
@@ -438,56 +603,82 @@ export default function StudioApp() {
   const toggleRecording = async () => {
     const engine = engineRef.current;
     if (!engine) return;
+    const resetRecording = () => {
+      if (recTimerRef.current) {
+        window.clearInterval(recTimerRef.current);
+        recTimerRef.current = null;
+      }
+      engine.setRecordingActive(false);
+      setRecording(false);
+      setRecSecs(0);
+    };
+    const saveRecording = ({ blob, ext }: { blob: Blob; ext: string }) => {
+      const usedHead = recordedHeadRef.current;
+      recordedHeadRef.current = false;
+      resetRecording();
+      try {
+        downloadBlob(blob, `model2ascii-${modeRef.current}-${Date.now()}.${ext}`);
+        showToast(
+          usedHead ? `Saved .${ext} — Head: Payam Tavakoli (CC BY 4.0)` : `Saved .${ext} video`,
+          false,
+          "other",
+          usedHead ? { label: "Copy credit", onClick: () => void copyHeadCredit() } : undefined
+        );
+      } catch {
+        showToast("Could not save recording.", true);
+      }
+    };
+    const recordingFailed = (err: unknown) => {
+      recordedHeadRef.current = false;
+      resetRecording();
+      if (!isAbortError(err)) showToast(err instanceof Error ? err.message : "Recording failed", true);
+    };
     if (recording) {
       if (stoppingRecRef.current) return;
       stoppingRecRef.current = true;
       try {
-        if (recTimerRef.current) {
-          window.clearInterval(recTimerRef.current);
-          recTimerRef.current = null;
-        }
-        const { blob, ext } = await getRecorder().stop();
-        setRecording(false);
-        setRecSecs(0);
-        downloadBlob(blob, `model2ascii-${settings.mode}-${Date.now()}.${ext}`);
-        showToast(`Saved .${ext} video`);
+        engine.flushFrame();
+        saveRecording(await getRecorder().stop());
       } catch (err) {
-        setRecording(false);
-        setRecSecs(0);
-        if (isAbortError(err)) return;
-        showToast(err instanceof Error ? err.message : "Recording failed", true);
+        recordingFailed(err);
       } finally {
         stoppingRecRef.current = false;
       }
       return;
     }
     try {
-      getRecorder().start(engine.getCanvas(), 30, (err) => {
-        if (recTimerRef.current) {
-          window.clearInterval(recTimerRef.current);
-          recTimerRef.current = null;
-        }
-        setRecording(false);
-        setRecSecs(0);
-        showToast(err.message, true);
-      });
+      recordedHeadRef.current = sourceKind === "model3d" && activeBuiltinModel === "head";
+      engine.setRecordingActive(true);
+      getRecorder().start(engine.getCanvas(), 30, recordingFailed, saveRecording);
       setRecording(true);
       setRecSecs(0);
       recTimerRef.current = window.setInterval(() => setRecSecs((s) => s + 1), 1000);
       showToast("Recording video…");
     } catch (err) {
+      recordedHeadRef.current = false;
+      engine.setRecordingActive(false);
       showToast(err instanceof Error ? err.message : "Recording not supported", true);
     }
   };
 
   const updateSplitFromClientX = useCallback(
     (clientX: number) => {
-      const w = Math.max(1, window.innerWidth);
-      const ratio = Math.max(0.01, Math.min(0.99, clientX / w));
+      const rect = engineRef.current?.getCanvasContentRect();
+      if (!rect?.width) return;
+      const ratio = Math.max(0.01, Math.min(0.99, (clientX - rect.left) / rect.width));
       patch({ showSourceSplit: Math.round(ratio * 100) / 100 });
     },
     [patch]
   );
+
+  if (webglError) {
+    return (
+      <div className="webgl-fallback" role="alert">
+        <h1>WebGL Unavailable</h1>
+        <p>{webglError}</p>
+      </div>
+    );
+  }
 
   const palDef = PALETTES[settings.palette];
   const isLight = Boolean(palDef.lightBackground);
@@ -498,10 +689,10 @@ export default function StudioApp() {
   const showGlow = settings.mode !== "blocks" && !isLight;
 
   return (
-    <div className={`studio-root${isLight ? " light-canvas" : ""}`}>
+    <div className={`studio-root${isLight ? " light-canvas" : ""}${panelOpen && uiVisible ? " bottom-panel" : ""}`}>
       <div
         ref={hostRef}
-        className="viewport-host"
+        className={`viewport-host${recording ? " recording" : ""}`}
         role="region"
         tabIndex={0}
         aria-label="ASCII viewport — focus for shortcuts: 1-6 modes, Space pause, R reset, H hide UI, arrows orbit, plus and minus zoom"
@@ -512,7 +703,9 @@ export default function StudioApp() {
           if (e.target !== e.currentTarget || e.ctrlKey || e.metaKey || e.altKey) return;
           if (e.code === "Space") {
             e.preventDefault();
-            setPausedState(!settings.paused);
+            const vid = sourceKind === "video" ? engineRef.current?.media.getVideo() : null;
+            const curPaused = vid ? vid.paused : settings.paused;
+            setPausedState(!curPaused);
             return;
           }
           if (e.key === "h" || e.key === "H") {
@@ -520,6 +713,7 @@ export default function StudioApp() {
             return;
           }
           if (e.key === "r" || e.key === "R") {
+            if (sourceKind !== "model3d") return;
             engineRef.current?.resetCamera();
             showToast("Camera reset");
             return;
@@ -556,14 +750,7 @@ export default function StudioApp() {
         }}
       />
 
-      {webglError && (
-        <div className="webgl-fallback" role="alert">
-          <h1>WebGL Unavailable</h1>
-          <p>{webglError}</p>
-        </div>
-      )}
-
-      {settings.showSourceSplit > 0.005 && !webglError && (
+      {splitVisible && splitRect && (
         <div
           className="split-handle"
           role="separator"
@@ -573,7 +760,11 @@ export default function StudioApp() {
           aria-valuemax={100}
           aria-valuenow={Math.round(settings.showSourceSplit * 100)}
           tabIndex={0}
-          style={{ left: `${settings.showSourceSplit * 100}%` }}
+          style={{
+            left: splitRect.left + splitRect.width * settings.showSourceSplit,
+            top: splitRect.top,
+            height: splitRect.height,
+          }}
           onPointerDown={(e) => {
             e.stopPropagation();
             splitDragRef.current = true;
@@ -594,16 +785,16 @@ export default function StudioApp() {
             splitDragRef.current = false;
           }}
           onKeyDown={(e) => {
-            if (e.key === "ArrowLeft") {
+            if (e.key === "ArrowLeft" || e.key === "Home") {
               e.preventDefault();
-              const next = Math.max(0, Math.round((settings.showSourceSplit - 0.02) * 100) / 100);
+              const next = e.key === "Home" ? 0 : Math.max(0, Math.round((settings.showSourceSplit - 0.02) * 100) / 100);
               patch({ showSourceSplit: next });
               if (next <= 0.005) {
                 window.requestAnimationFrame(() => (splitSliderRef.current ?? hostRef.current)?.focus({ preventScroll: true }));
               }
-            } else if (e.key === "ArrowRight") {
+            } else if (e.key === "ArrowRight" || e.key === "End") {
               e.preventDefault();
-              patch({ showSourceSplit: Math.min(1, Math.round((settings.showSourceSplit + 0.02) * 100) / 100) });
+              patch({ showSourceSplit: e.key === "End" ? 1 : Math.min(1, Math.round((settings.showSourceSplit + 0.02) * 100) / 100) });
             }
           }}
         />
@@ -631,8 +822,14 @@ export default function StudioApp() {
               window.requestAnimationFrame(() => hostRef.current?.focus({ preventScroll: true }));
             }}
           >
-            Show UI (H)
+            <span className="label-desktop">Show UI (H)</span>
+            <span className="label-mobile">Show UI</span>
           </button>
+          {recording && (
+            <button type="button" className="icon-btn rec" onClick={() => void toggleRecording()}>
+              Stop {formatClock(recSecs)}
+            </button>
+          )}
           {sourceKind === "webcam" && (
             <button type="button" className="icon-btn rec" onClick={stopWebcam}>
               Stop Cam
@@ -682,10 +879,10 @@ export default function StudioApp() {
                 className={`icon-btn${panelOpen ? " active" : ""}`}
                 aria-expanded={panelOpen}
                 aria-controls={panelOpen ? inspectorId : undefined}
-                aria-label={panelOpen ? "Hide controls" : "Show controls"}
+                aria-label={panelOpen ? "Panel — hide controls" : "Panel — show controls"}
                 onClick={() => setPanelOpen((v) => !v)}
               >
-                {panelOpen ? "Hide" : "Controls"}
+                Panel
               </button>
             </div>
           </header>
@@ -704,9 +901,10 @@ export default function StudioApp() {
                 className="range"
                 aria-label="Video playback position"
                 min={0}
-                max={Math.max(0.1, videoTime.dur)}
+                max={videoTime.dur || 1}
+                disabled={!videoTime.dur}
                 step={0.05}
-                value={Math.min(videoTime.cur, Math.max(0.1, videoTime.dur))}
+                value={Math.min(videoTime.cur, videoTime.dur)}
                 onChange={(e) => {
                   const next = parseFloat(e.target.value);
                   const vid = engineRef.current?.media.getVideo();
@@ -715,7 +913,7 @@ export default function StudioApp() {
                 }}
               />
               <span className="video-time">
-                {formatClock(videoTime.cur)} / {formatClock(videoTime.dur)}
+                {formatClock(videoTime.cur)} / {videoTime.dur ? formatClock(videoTime.dur) : "--:--"}
               </span>
             </div>
           )}
@@ -740,8 +938,14 @@ export default function StudioApp() {
           </nav>
 
           {panelOpen && (
-            <aside id={inspectorId} className="inspector" aria-label="ASCII controls">
-              <div className="inspector-scroll">
+            <aside
+              id={inspectorId}
+              className="inspector"
+              aria-label="ASCII controls"
+              data-more-below={inspectorHasMore ? "true" : "false"}
+              onScroll={syncOverflow}
+            >
+              <div ref={inspectorScrollRef} className="inspector-scroll" onScroll={syncOverflow}>
                 <section className="section">
                   <h2 className="section-title">Source</h2>
                   <div className="seg-grid cols-5" role="group" aria-label="Built-in 3D models">
@@ -776,10 +980,19 @@ export default function StudioApp() {
                     >
                       {sourceKind === "webcam" ? "Stop Cam" : "Webcam"}
                     </button>
+                    <button
+                      type="button"
+                      className="action-btn"
+                      onClick={() => {
+                        setUiVisible(false);
+                        hostRef.current?.focus({ preventScroll: true });
+                      }}
+                    >
+                      Hide UI
+                    </button>
                   </div>
                   <SliderField
                     label="Source / ASCII split"
-                    ariaLabel="Source / ASCII split"
                     inputRef={splitSliderRef}
                     value={settings.showSourceSplit}
                     min={0}
@@ -796,7 +1009,6 @@ export default function StudioApp() {
                       <button
                         type="button"
                         className={`action-btn${settings.paused ? " primary" : ""}`}
-                        aria-pressed={settings.paused}
                         onClick={() => setPausedState(!settings.paused)}
                       >
                         {settings.paused ? "Resume Motion" : "Pause Motion"}
@@ -848,7 +1060,6 @@ export default function StudioApp() {
                       </label>
                       <select
                         id={charsetSelectId}
-                        aria-label="Character set"
                         className="select"
                         value={settings.charset}
                         onChange={(e) => patch({ charset: e.target.value as CharsetId })}
@@ -1095,7 +1306,7 @@ export default function StudioApp() {
                 </section>
               </div>
 
-              <footer className="inspector-footer" aria-label="Export">
+              <footer className="inspector-footer" role="region" aria-label="Export">
                 <div className="footer-head">
                   <span className="section-title" style={{ margin: 0 }}>
                     Export
@@ -1134,6 +1345,14 @@ export default function StudioApp() {
                     {recording ? "Stop" : "Video"}
                   </button>
                 </div>
+                {sourceKind === "model3d" && activeBuiltinModel === "head" && (
+                  <div className="hint-line">
+                    Head render (CC BY 4.0):{" "}
+                    <button type="button" className="credit-copy-btn" onClick={() => void copyHeadCredit()}>
+                      Copy credit
+                    </button>
+                  </div>
+                )}
               </footer>
             </aside>
           )}
@@ -1149,11 +1368,20 @@ export default function StudioApp() {
 
       {toast && (
         <div
-          className={`toast${toast.error ? " error" : ""}`}
+          className={`toast${toast.error ? " error" : ""}${!uiVisible ? " compact-corner" : ""}${toast.action ? " has-action" : ""}`}
           role={toast.error ? "alert" : "status"}
           aria-live={toast.error ? "assertive" : "polite"}
+          onMouseEnter={toast.action && !toast.sticky ? pauseToastClear : undefined}
+          onMouseLeave={toast.action && !toast.sticky ? () => scheduleToastClear(2600) : undefined}
+          onFocusCapture={toast.action && !toast.sticky ? pauseToastClear : undefined}
+          onBlurCapture={toast.action && !toast.sticky ? () => scheduleToastClear(2600) : undefined}
         >
-          {toast.msg}
+          <span>{toast.msg}</span>
+          {toast.action && (
+            <button type="button" className="toast-action" onClick={toast.action.onClick}>
+              {toast.action.label}
+            </button>
+          )}
         </div>
       )}
     </div>

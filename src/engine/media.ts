@@ -11,7 +11,7 @@ function stopStream(stream: MediaStream | null): void {
   }
 }
 
-function waitForVideoReady(vid: HTMLVideoElement, signal?: AbortSignal): Promise<void> {
+function waitForVideoReady(vid: HTMLVideoElement, signal?: AbortSignal, timeoutMs = 15000): Promise<void> {
   if (signal?.aborted) {
     return Promise.reject(new DOMException("Superseded media load", "AbortError"));
   }
@@ -19,7 +19,12 @@ function waitForVideoReady(vid: HTMLVideoElement, signal?: AbortSignal): Promise
     return Promise.resolve();
   }
   return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error("Timed out waiting for video frame."));
+    }, timeoutMs);
     const cleanup = () => {
+      clearTimeout(timer);
       vid.removeEventListener("loadeddata", onLoaded);
       vid.removeEventListener("error", onError);
       signal?.removeEventListener("abort", onAbort);
@@ -46,21 +51,39 @@ function waitForVideoReady(vid: HTMLVideoElement, signal?: AbortSignal): Promise
   });
 }
 
-function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+function awaitWithAbort<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal,
+  timeoutMs?: number,
+  timeoutMsg = "Timed out waiting for media."
+): Promise<T> {
   if (signal?.aborted) {
     return Promise.reject(new DOMException("Superseded media load", "AbortError"));
   }
-  if (!signal) return promise;
+  if (!signal && !timeoutMs) return promise;
   return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(new DOMException("Superseded media load", "AbortError"));
-    signal.addEventListener("abort", onAbort, { once: true });
+    const timer = timeoutMs
+      ? setTimeout(() => {
+          signal?.removeEventListener("abort", onAbort);
+          reject(new Error(timeoutMsg));
+        }, timeoutMs)
+      : null;
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(new DOMException("Superseded media load", "AbortError"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
     promise.then(
       (val) => {
-        signal.removeEventListener("abort", onAbort);
+        cleanup();
         resolve(val);
       },
       (err) => {
-        signal.removeEventListener("abort", onAbort);
+        cleanup();
         reject(err);
       }
     );
@@ -82,6 +105,7 @@ export class MediaSourceController {
   private image: HTMLImageElement | null = null;
   private video: HTMLVideoElement | null = null;
   private stream: MediaStream | null = null;
+  private streamEndCleanup: (() => void) | null = null;
   private objectUrl: string | null = null;
   private loadToken = 0;
   private pendingAborts = new Set<() => void>();
@@ -164,6 +188,10 @@ export class MediaSourceController {
             onAbort();
             return;
           }
+          if (img.naturalWidth <= 0 || img.naturalHeight <= 0) {
+            reject(new Error("Image has zero dimensions."));
+            return;
+          }
           resolve();
         };
         img.onerror = () => {
@@ -194,7 +222,7 @@ export class MediaSourceController {
     return label ?? (file instanceof File ? file.name : "pasted-image.png");
   }
 
-  async loadVideoFile(file: File, isCurrent?: () => boolean): Promise<string> {
+  async loadVideoFile(file: File, isCurrent?: () => boolean, shouldPlay = () => true): Promise<string> {
     const { token, controller, done } = this.beginPending();
     const url = URL.createObjectURL(file);
     const vid = document.createElement("video");
@@ -202,11 +230,17 @@ export class MediaSourceController {
     vid.muted = true;
     vid.playsInline = true;
     vid.crossOrigin = "anonymous";
+    vid.preload = "auto";
     vid.src = url;
 
     try {
+      let playPromise = shouldPlay() ? vid.play().catch(() => {}) : undefined;
       await waitForVideoReady(vid, controller.signal);
-      await awaitWithAbort(vid.play().catch(() => {}), controller.signal);
+      // Motion may have been resumed while the first frame was loading.
+      if (!playPromise && shouldPlay()) playPromise = vid.play().catch(() => {});
+      if (playPromise) {
+        await awaitWithAbort(playPromise, controller.signal, 15000, "Timed out starting video playback.");
+      }
     } catch (err) {
       done();
       disposeTempVideo(vid, null, url);
@@ -225,7 +259,7 @@ export class MediaSourceController {
     return file.name;
   }
 
-  async startWebcam(isCurrent?: () => boolean): Promise<string> {
+  async startWebcam(isCurrent?: () => boolean, onEnded?: () => void): Promise<string> {
     const { token, controller, done } = this.beginPending();
     if (!navigator.mediaDevices?.getUserMedia) {
       done();
@@ -267,7 +301,7 @@ export class MediaSourceController {
     controller.signal.addEventListener("abort", cleanupOnce, { once: true });
 
     try {
-      await awaitWithAbort(vid.play(), controller.signal);
+      await awaitWithAbort(vid.play(), controller.signal, 15000, "Timed out starting webcam stream.");
       await waitForVideoReady(vid, controller.signal);
     } catch (err) {
       done();
@@ -286,6 +320,22 @@ export class MediaSourceController {
     this.releaseCurrent();
     this.stream = stream;
     this.video = vid;
+    if (onEnded) {
+      const tracks = stream.getVideoTracks();
+      const handleEnded = () => {
+        if (this.stream !== stream) return;
+        this.releaseCurrent();
+        onEnded();
+      };
+      for (const tr of tracks) {
+        tr.addEventListener("ended", handleEnded, { once: true });
+      }
+      this.streamEndCleanup = () => {
+        for (const tr of tracks) {
+          tr.removeEventListener("ended", handleEnded);
+        }
+      };
+    }
     return "Webcam";
   }
 
@@ -296,6 +346,10 @@ export class MediaSourceController {
   }
 
   private releaseCurrent(): void {
+    if (this.streamEndCleanup) {
+      this.streamEndCleanup();
+      this.streamEndCleanup = null;
+    }
     if (this.video) {
       this.video.pause();
       this.video.srcObject = null;

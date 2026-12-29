@@ -54,7 +54,6 @@ const UNSAFE_GLYPH_RE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}]/u;
 
 export function isSafeGlyphCodePoint(code: number): boolean {
   if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return false;
-  if (code === 0x180e) return false;
   if ((code & 0xffff) >= 0xfffe) return false;
   return !UNSAFE_GLYPH_RE.test(String.fromCodePoint(code));
 }
@@ -99,7 +98,8 @@ export function buildGlyphAtlasAndLookup(
   cellW = ATLAS_CELL_W,
   cellH = ATLAS_CELL_H,
   pad = ATLAS_PAD,
-  fontFamily = '"JetBrains Mono", "Cascadia Mono", "Consolas", monospace'
+  fontFamily = '"JetBrains Mono", "Cascadia Mono", "Consolas", monospace',
+  computeMetrics = true
 ): {
   canvas: HTMLCanvasElement;
   charList: string[];
@@ -158,6 +158,8 @@ export function buildGlyphAtlasAndLookup(
     ctx.fillText(ch, gx + cellW / 2, gy + cellH / 2 + 1);
     ctx.restore();
 
+    if (!computeMetrics) continue;
+
     const img = ctx.getImageData(gx, gy, cellW, cellH).data;
     const vec: Vec6 = [0, 0, 0, 0, 0, 0];
     const counts = [0, 0, 0, 0, 0, 0];
@@ -188,6 +190,19 @@ export function buildGlyphAtlasAndLookup(
     if (mean > maxMean) maxMean = mean;
     rawMeans.push(mean);
     rawGlyphs.push({ vec });
+  }
+
+  if (!computeMetrics) {
+    return {
+      canvas,
+      charList,
+      densityOrder: charList.map((_, i) => i),
+      cols,
+      rows,
+      strideW,
+      strideH,
+      glyphs: charList.map(() => ({ vec: [0, 0, 0, 0, 0, 0] as Vec6 })),
+    };
   }
 
   const densityOrder = rawMeans
